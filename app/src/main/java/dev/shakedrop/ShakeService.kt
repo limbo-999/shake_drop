@@ -97,8 +97,10 @@ class ShakeService : AccessibilityService(), SensorEventListener {
         if (overlay == null) return
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val pkg = event.packageName?.toString()
-            // ушли с рабочего стола (открыли приложение и т.п.) — убираем оверлей
-            if (pkg != null && pkg != homePackage() && pkg != packageName) dismiss()
+            // ушли с рабочего стола (открыли приложение и т.п.) — убираем оверлей.
+            // Системные окна (шторка, скриншот) оверлей не закрывают.
+            val system = pkg == "com.android.systemui" || (pkg?.contains("screenshot") == true)
+            if (pkg != null && !system && pkg != homePackage() && pkg != packageName) dismiss()
         }
     }
 

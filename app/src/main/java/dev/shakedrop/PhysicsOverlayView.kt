@@ -4,7 +4,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
+import android.graphics.RectF
 import android.view.Choreographer
 import android.view.GestureDetector
 import android.view.MotionEvent
@@ -24,7 +27,7 @@ import kotlin.random.Random
  * и рисует поверх него иконки как физические тела (JBox2D).
  *
  * Гравитацию задаёт наклон телефона (setTilt), касание расталкивает иконки,
- * двойной тап вызывает onClose.
+ * двойной тап плавно возвращает иконки на места и затем вызывает onClose.
  */
 class PhysicsOverlayView(
     context: Context,
@@ -33,7 +36,30 @@ class PhysicsOverlayView(
     private val onClose: () -> Unit
 ) : View(context), Choreographer.FrameCallback {
 
-    private class Item(val bitmap: Bitmap, val body: Body)
+    companion object {
+        /** Какую часть стороны узла лаунчера занимает сама иконка. Подбирается под лаунчер. */
+        private const val ICON_FRACTION = 0.70f
+
+        /** Скругление углов иконки (доля стороны). */
+        private const val CORNER = 0.24f
+
+        /** Длительность возврата иконок на места. */
+        private const val RETURN_MS = 450f
+    }
+
+    private class Item(
+        val bitmap: Bitmap,
+        val body: Body,
+        val homeX: Float,
+        val homeY: Float
+    ) {
+        var x = homeX
+        var y = homeY
+        var angleDeg = 0f
+        var startX = 0f
+        var startY = 0f
+        var startAngle = 0f
+    }
 
     private val bgW = bg.width
     private val bgH = bg.height
@@ -44,13 +70,15 @@ class PhysicsOverlayView(
 
     private var running = true
     private var lastFrameNs = 0L
+    private var returning = false
+    private var returnStartNs = 0L
 
     private val gestures = GestureDetector(
         context,
         object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
             override fun onDoubleTap(e: MotionEvent): Boolean {
-                onClose()
+                startReturn()
                 return true
             }
         }
@@ -59,14 +87,14 @@ class PhysicsOverlayView(
     init {
         val density = context.resources.displayMetrics.density
 
-        val sorted = rects
-            .map { Rect(it).also { r -> r.intersect(0, 0, bgW, bgH) } }
+        val icons = rects
+            .map { iconRect(it) }
             .filter { it.width() > 8 && it.height() > 8 }
             .sortedBy { it.top }
 
-        // Сначала вырезаем иконки, потом закрашиваем их места на фоне
-        val crops = sorted.map { Bitmap.createBitmap(bg, it.left, it.top, it.width(), it.height()) }
-        Inpaint.erase(bg, sorted, (6 * density).toInt())
+        // Сначала вырезаем иконки (со скруглением), потом закрашиваем их места на фоне
+        val crops = icons.map { maskedCrop(it) }
+        Inpaint.erase(bg, icons, (5 * density).toInt())
 
         world.setAllowSleep(false)
 
@@ -78,16 +106,19 @@ class PhysicsOverlayView(
         addWall(-t, hm / 2f, t, hm)        // левая стена
         addWall(wm + t, hm / 2f, t, hm)    // правая стена
 
-        for ((i, r) in sorted.withIndex()) {
+        for ((i, r) in icons.withIndex()) {
+            val cx = r.exactCenterX()
+            val cy = r.exactCenterY()
+
             val bd = BodyDef()
             bd.type = BodyType.DYNAMIC
-            bd.position.set(r.exactCenterX() / ppm, (bgH - r.exactCenterY()) / ppm)
+            bd.position.set(cx / ppm, (bgH - cy) / ppm)
             bd.angularDamping = 0.4f
             bd.linearDamping = 0.1f
             val body = world.createBody(bd)
 
             val shape = PolygonShape()
-            shape.setAsBox(r.width() / 2f / ppm * 0.92f, r.height() / 2f / ppm * 0.92f)
+            shape.setAsBox(r.width() / 2f / ppm * 0.95f, r.height() / 2f / ppm * 0.95f)
             val fd = FixtureDef()
             fd.shape = shape
             fd.density = 1f
@@ -98,8 +129,33 @@ class PhysicsOverlayView(
             body.setAngularVelocity((Random.nextFloat() - 0.5f) * 4f)
             body.setLinearVelocity(Vec2((Random.nextFloat() - 0.5f) * 3f, Random.nextFloat() * 2f))
 
-            items.add(Item(crops[i], body))
+            items.add(Item(crops[i], body, cx, cy))
         }
+    }
+
+    /** Из прямоугольника узла лаунчера делает квадрат самой иконки. */
+    private fun iconRect(node: Rect): Rect {
+        val side = (minOf(node.width(), node.height()) * ICON_FRACTION).toInt()
+        val cx = node.centerX()
+        // Если под иконкой есть подпись (узел заметно выше, чем шире), иконка у верхнего края
+        val cy = if (node.height() > node.width() * 1.2f) node.top + node.width() / 2 else node.centerY()
+        val left = cx - side / 2
+        val top = cy - side / 2
+        val out = Rect(left, top, left + side, top + side)
+        out.intersect(0, 0, bgW, bgH)
+        return out
+    }
+
+    /** Вырезает область из снимка и обрезает по скруглённому квадрату. */
+    private fun maskedCrop(r: Rect): Bitmap {
+        val out = Bitmap.createBitmap(r.width(), r.height(), Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        val radius = r.width() * CORNER
+        c.drawRoundRect(RectF(0f, 0f, r.width().toFloat(), r.height().toFloat()), radius, radius, p)
+        p.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+        c.drawBitmap(bg, -r.left.toFloat(), -r.top.toFloat(), p)
+        return out
     }
 
     private fun addWall(cx: Float, cy: Float, hx: Float, hy: Float) {
@@ -123,6 +179,20 @@ class PhysicsOverlayView(
         world.setGravity(Vec2(gx, gy))
     }
 
+    private fun startReturn() {
+        if (returning) return
+        returning = true
+        returnStartNs = 0L
+        for (item in items) {
+            item.startX = item.x
+            item.startY = item.y
+            var a = item.angleDeg % 360f
+            if (a > 180f) a -= 360f
+            if (a < -180f) a += 360f
+            item.startAngle = a
+        }
+    }
+
     fun stop() {
         running = false
         Choreographer.getInstance().removeFrameCallback(this)
@@ -140,6 +210,26 @@ class PhysicsOverlayView(
 
     override fun doFrame(frameTimeNanos: Long) {
         if (!running) return
+
+        if (returning) {
+            if (returnStartNs == 0L) returnStartNs = frameTimeNanos
+            val t = ((frameTimeNanos - returnStartNs) / 1_000_000f / RETURN_MS).coerceIn(0f, 1f)
+            val e = t * t * (3f - 2f * t) // плавный старт и остановка
+            for (item in items) {
+                item.x = item.startX + (item.homeX - item.startX) * e
+                item.y = item.startY + (item.homeY - item.startY) * e
+                item.angleDeg = item.startAngle * (1f - e)
+            }
+            invalidate()
+            if (t >= 1f) {
+                running = false
+                onClose()
+                return
+            }
+            Choreographer.getInstance().postFrameCallback(this)
+            return
+        }
+
         val dt = if (lastFrameNs == 0L) {
             1f / 60f
         } else {
@@ -147,6 +237,12 @@ class PhysicsOverlayView(
         }
         lastFrameNs = frameTimeNanos
         world.step(dt, 8, 3)
+        for (item in items) {
+            val p = item.body.position
+            item.x = p.x * ppm
+            item.y = bgH - p.y * ppm
+            item.angleDeg = -item.body.angle * 57.29578f
+        }
         invalidate()
         Choreographer.getInstance().postFrameCallback(this)
     }
@@ -157,13 +253,9 @@ class PhysicsOverlayView(
         }
         canvas.drawBitmap(bg, 0f, 0f, null)
         for (item in items) {
-            val p = item.body.position
-            val cx = p.x * ppm
-            val cy = bgH - p.y * ppm
-            val deg = -item.body.angle * 57.29578f
             canvas.save()
-            canvas.translate(cx, cy)
-            canvas.rotate(deg)
+            canvas.translate(item.x, item.y)
+            canvas.rotate(item.angleDeg)
             canvas.drawBitmap(item.bitmap, -item.bitmap.width / 2f, -item.bitmap.height / 2f, paint)
             canvas.restore()
         }
@@ -171,7 +263,7 @@ class PhysicsOverlayView(
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         gestures.onTouchEvent(e)
-        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN && !returning) {
             val px = e.x * bgW / width.coerceAtLeast(1)
             val py = e.y * bgH / height.coerceAtLeast(1)
             poke(px, py)
