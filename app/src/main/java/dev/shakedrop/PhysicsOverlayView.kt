@@ -23,8 +23,12 @@ import kotlin.math.hypot
 import kotlin.random.Random
 
 /**
- * Полноэкранный оверлей: показывает снимок рабочего стола без иконок
- * и рисует поверх него иконки как физические тела (JBox2D).
+ * Оверлей: показывает снимок рабочего стола без иконок и рисует поверх него иконки
+ * как физические тела (JBox2D).
+ *
+ * Окно оверлея не закрывает верхнюю полосу (статус-бар, остров) на [insetTop] пикселей
+ * и нижнюю на [insetBottom], поэтому шторка и системные жесты остаются доступными.
+ * Координаты внутри (bg, rects, положения иконок) считаются от верхнего левого угла экрана.
  *
  * Гравитацию задаёт наклон телефона (setTilt), касание расталкивает иконки,
  * двойной тап плавно возвращает иконки на места и затем вызывает onClose.
@@ -33,6 +37,8 @@ class PhysicsOverlayView(
     context: Context,
     private val bg: Bitmap,
     rects: List<Rect>,
+    private val insetTop: Int,
+    private val insetBottom: Int,
     private val onClose: () -> Unit
 ) : View(context), Choreographer.FrameCallback {
 
@@ -98,21 +104,32 @@ class PhysicsOverlayView(
 
         world.setAllowSleep(false)
 
-        val wm = bgW / ppm
-        val hm = bgH / ppm
+        // Пол и потолок совпадают с границами окна оверлея
         val t = 2f // толщина стен в метрах, чтобы быстрые иконки не пролетали насквозь
-        addWall(wm / 2f, -t, wm, t)        // пол
-        addWall(wm / 2f, hm + t, wm, t)    // потолок
-        addWall(-t, hm / 2f, t, hm)        // левая стена
-        addWall(wm + t, hm / 2f, t, hm)    // правая стена
+        val wm = bgW / ppm
+        val floorY = insetBottom / ppm
+        val ceilY = (bgH - insetTop) / ppm
+        val midY = (floorY + ceilY) / 2f
+        val halfH = (ceilY - floorY) / 2f + t
+        addWall(wm / 2f, floorY - t, wm, t)   // пол
+        addWall(wm / 2f, ceilY + t, wm, t)    // потолок
+        addWall(-t, midY, t, halfH)           // левая стена
+        addWall(wm + t, midY, t, halfH)       // правая стена
 
         for ((i, r) in icons.withIndex()) {
             val cx = r.exactCenterX()
             val cy = r.exactCenterY()
 
+            // Иконки, чей центр попадает в закрытые полосы (например, док у самого низа),
+            // стартуют внутри окна оверлея, иначе физика вытолкнет их из стены
+            val hw = r.width() / 2f / ppm
+            val hh = r.height() / 2f / ppm
             val bd = BodyDef()
             bd.type = BodyType.DYNAMIC
-            bd.position.set(cx / ppm, (bgH - cy) / ppm)
+            bd.position.set(
+                (cx / ppm).coerceIn(hw, wm - hw),
+                ((bgH - cy) / ppm).coerceIn(floorY + hh, maxOf(floorY + hh, ceilY - hh))
+            )
             bd.angularDamping = 0.4f
             bd.linearDamping = 0.1f
             val body = world.createBody(bd)
@@ -248,9 +265,8 @@ class PhysicsOverlayView(
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (width > 0 && height > 0) {
-            canvas.scale(width / bgW.toFloat(), height / bgH.toFloat())
-        }
+        // Окно начинается на insetTop пикселей ниже верха экрана
+        canvas.translate(0f, -insetTop.toFloat())
         canvas.drawBitmap(bg, 0f, 0f, null)
         for (item in items) {
             canvas.save()
@@ -264,9 +280,7 @@ class PhysicsOverlayView(
     override fun onTouchEvent(e: MotionEvent): Boolean {
         gestures.onTouchEvent(e)
         if (e.actionMasked == MotionEvent.ACTION_DOWN && !returning) {
-            val px = e.x * bgW / width.coerceAtLeast(1)
-            val py = e.y * bgH / height.coerceAtLeast(1)
-            poke(px, py)
+            poke(e.x, e.y + insetTop)
         }
         return true
     }

@@ -18,10 +18,16 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Display
+import android.view.Gravity
+import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.sqrt
 
 /**
@@ -29,17 +35,33 @@ import kotlin.math.sqrt
  *  1. слушает акселерометр и ловит встряску;
  *  2. если сейчас открыт рабочий стол — находит иконки через дерево доступности;
  *  3. делает скриншот, показывает поверх экрана PhysicsOverlayView.
+ *
+ * Оверлей не закрывает верхнюю и нижнюю полосы (статус-бар с островом, жесты).
+ * Пока открыта шторка или центр управления, оверлей прячется и сам возвращается.
+ * Причина каждого закрытия записывается (см. lastNote), чтобы её можно было прочитать в приложении.
  */
 class ShakeService : AccessibilityService(), SensorEventListener {
 
     companion object {
         private const val TAG = "ShakeDrop"
+        private const val PREFS = "shakedrop"
+        private const val POLL_MS = 400L
 
         @Volatile
         var instance: ShakeService? = null
 
         @Volatile
         var lastDump: String = "Дампа пока нет: встряхни телефон на рабочем столе или нажми тест."
+
+        private val eventLog = ArrayList<String>()
+
+        fun lastNote(ctx: Context): String =
+            ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("last", null) ?: "пока ничего не было"
+
+        /** Всё, что нужно для разбора проблем: причина последнего закрытия, дамп иконок, события окон. */
+        fun report(ctx: Context): String =
+            "Последнее событие: ${lastNote(ctx)}\n\n$lastDump\nСобытия окон во время эффекта:\n" +
+                eventLog.joinToString("\n")
     }
 
     private lateinit var sensorManager: SensorManager
@@ -47,6 +69,9 @@ class ShakeService : AccessibilityService(), SensorEventListener {
     private val handler = Handler(Looper.getMainLooper())
 
     private var overlay: PhysicsOverlayView? = null
+    private var overlayLp: WindowManager.LayoutParams? = null
+    private var covering = true
+    private var foreignStreak = 0
     private var busy = false
 
     // сглаженные показания акселерометра (для наклона)
@@ -63,10 +88,18 @@ class ShakeService : AccessibilityService(), SensorEventListener {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     stopSensors()
-                    dismiss()
+                    dismiss("экран выключился")
                 }
                 Intent.ACTION_SCREEN_ON -> startSensors()
             }
+        }
+    }
+
+    private val poller = object : Runnable {
+        override fun run() {
+            val v = overlay ?: return
+            checkFocus(v)
+            if (overlay != null) handler.postDelayed(this, POLL_MS)
         }
     }
 
@@ -75,6 +108,14 @@ class ShakeService : AccessibilityService(), SensorEventListener {
         instance = this
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+
+        // Если прошлый эффект оборвался без нашей команды, значит, службу или процесс остановила система
+        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean("active", false)) {
+            prefs.edit().putBoolean("active", false).apply()
+            note("прошлый эффект оборвался без команды: службу или процесс остановила система")
+        }
+
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
@@ -87,7 +128,7 @@ class ShakeService : AccessibilityService(), SensorEventListener {
         instance = null
         stopSensors()
         runCatching { unregisterReceiver(screenReceiver) }
-        dismiss()
+        dismiss("служба отключена")
         return super.onUnbind(intent)
     }
 
@@ -95,12 +136,16 @@ class ShakeService : AccessibilityService(), SensorEventListener {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         if (overlay == null) return
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val pkg = event.packageName?.toString()
-            // ушли с рабочего стола (открыли приложение и т.п.) — убираем оверлей.
-            // Системные окна (шторка, скриншот) оверлей не закрывают.
-            val system = pkg == "com.android.systemui" || (pkg?.contains("screenshot") == true)
-            if (pkg != null && !system && pkg != homePackage() && pkg != packageName) dismiss()
+        val pkg = event.packageName?.toString() ?: "?"
+        val cls = event.className?.toString() ?: "?"
+        eventLog.add("${stamp()} ${AccessibilityEvent.eventTypeToString(event.eventType)} $pkg $cls")
+        if (eventLog.size > 25) eventLog.removeAt(0)
+
+        // В HyperOS недавние приложения живут внутри лаунчера: узнаём их по названию класса
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            cls.contains("recent", ignoreCase = true)
+        ) {
+            dismiss("открыты недавние приложения ($pkg $cls)")
         }
     }
 
@@ -192,22 +237,45 @@ class ShakeService : AccessibilityService(), SensorEventListener {
         )
     }
 
+    /** Высота верхней (статус-бар, остров) и нижней (жесты, кнопки) полос, которые оверлей не закрывает. */
+    private fun barInsets(): Pair<Int, Int> {
+        val density = resources.displayMetrics.density
+        val min = (24 * density).toInt()
+        val ins = windowManager.maximumWindowMetrics.windowInsets
+            .getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+        return Pair(maxOf(ins.top, min), maxOf(ins.bottom, min))
+    }
+
     private fun showOverlay(bmp: Bitmap, icons: List<Rect>) {
         try {
-            val view = PhysicsOverlayView(this, bmp, icons) { handler.post { dismiss() } }
+            val (top, bottom) = barInsets()
+            val view = PhysicsOverlayView(this, bmp, icons, top, bottom) {
+                handler.post { dismiss("двойной тап") }
+            }
             val lp = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
+                bmp.width,
+                bmp.height - top - bottom,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT
             )
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.x = 0
+            lp.y = top
             lp.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             windowManager.addView(view, lp)
             overlay = view
+            overlayLp = lp
+            covering = true
+            foreignStreak = 0
+            eventLog.clear()
+            getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("active", true).apply()
+            note("эффект запущен (полосы без оверлея: сверху $top px, снизу $bottom px)")
+            handler.removeCallbacks(poller)
+            handler.postDelayed(poller, 1000)
         } catch (t: Throwable) {
             Log.e(TAG, "overlay failed", t)
             say("Ошибка оверлея: ${t.javaClass.simpleName}")
@@ -216,12 +284,68 @@ class ShakeService : AccessibilityService(), SensorEventListener {
         }
     }
 
-    fun dismiss() {
+    fun dismiss(reason: String = "закрыто") {
         val v = overlay ?: return
         overlay = null
+        overlayLp = null
+        handler.removeCallbacks(poller)
         v.stop()
         runCatching { windowManager.removeView(v) }
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("active", false).apply()
+        note("эффект закрыт: $reason")
     }
+
+    /**
+     * Раз в 0,4 с смотрит, какое окно сейчас в фокусе:
+     *  - рабочий стол или мы сами: оверлей показан;
+     *  - системный интерфейс (шторка, центр управления): оверлей прячется и не ловит касания;
+     *  - обычное приложение два раза подряд: эффект закрывается.
+     */
+    private fun checkFocus(v: PhysicsOverlayView) {
+        val home = homePackage()
+
+        for (w in windows) {
+            val title = w.title?.toString() ?: continue
+            if (title.contains("recent", ignoreCase = true)) {
+                dismiss("недавние приложения (окно «$title»)")
+                return
+            }
+        }
+
+        val active = rootInActiveWindow?.packageName?.toString() ?: return
+        when {
+            active == home || active == packageName -> {
+                foreignStreak = 0
+                setCovering(true, "в фокусе рабочий стол")
+            }
+            isSystemUi(active) -> {
+                foreignStreak = 0
+                setCovering(false, "в фокусе системный интерфейс ($active)")
+            }
+            else -> {
+                foreignStreak++
+                if (foreignStreak >= 2) dismiss("на экране приложение $active")
+            }
+        }
+    }
+
+    private fun setCovering(cover: Boolean, why: String) {
+        val v = overlay ?: return
+        val lp = overlayLp ?: return
+        if (covering == cover) return
+        covering = cover
+        v.visibility = if (cover) View.VISIBLE else View.INVISIBLE
+        lp.flags = if (cover) {
+            lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        } else {
+            lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        runCatching { windowManager.updateViewLayout(v, lp) }
+        note(if (cover) "оверлей показан: $why" else "оверлей спрятан: $why")
+    }
+
+    private fun isSystemUi(pkg: String): Boolean =
+        pkg == "android" || pkg.contains("systemui") || pkg.contains("screenshot")
 
     // ---------------------------------------------------------------- поиск иконок
 
@@ -287,6 +411,15 @@ class ShakeService : AccessibilityService(), SensorEventListener {
         val inter = i.width().toLong() * i.height()
         val smaller = minOf(a.width().toLong() * a.height(), b.width().toLong() * b.height())
         return smaller > 0 && inter * 2 > smaller
+    }
+
+    // ---------------------------------------------------------------- служебное
+
+    private fun stamp(): String = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+
+    private fun note(text: String) {
+        Log.d(TAG, text)
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("last", "${stamp()} $text").apply()
     }
 
     private fun say(msg: String) {

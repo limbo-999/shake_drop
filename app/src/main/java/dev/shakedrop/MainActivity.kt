@@ -34,7 +34,7 @@ class MainActivity : Activity() {
             }
         }
 
-        status = TextView(this).apply { textSize = 20f }
+        status = TextView(this).apply { textSize = 16f }
         column.addView(status)
         column.addView(TextView(this).apply {
             text = HELP
@@ -49,18 +49,15 @@ class MainActivity : Activity() {
             )
         })
         column.addView(button("2. Тест: иконки упадут через 3 секунды") { runTest() })
-        column.addView(button("Скопировать дамп поиска иконок") { copyDump() })
+        column.addView(button("Скопировать отчёт (дамп иконок и события)") { copyReport() })
 
         setContentView(ScrollView(this).apply { addView(column) })
     }
 
     override fun onResume() {
         super.onResume()
-        status.text = if (ShakeService.instance != null) {
-            "Служба работает ✓"
-        } else {
-            "Служба не включена ✗"
-        }
+        val service = if (ShakeService.instance != null) "Служба: работает ✓" else "Служба: не включена ✗"
+        status.text = "$service\nПоследнее событие: ${ShakeService.lastNote(this)}"
     }
 
     private fun runTest() {
@@ -73,10 +70,10 @@ class MainActivity : Activity() {
         moveTaskToBack(true) // уходим на рабочий стол
     }
 
-    private fun copyDump() {
+    private fun copyReport() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("ShakeDrop dump", ShakeService.lastDump))
-        toast("Дамп скопирован")
+        cm.setPrimaryClip(ClipData.newPlainText("ShakeDrop report", ShakeService.report(this)))
+        toast("Отчёт скопирован")
     }
 
     private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
@@ -92,6 +89,7 @@ class MainActivity : Activity() {
 • Включи ShakeDrop в «Специальных возможностях». Если пункт недоступен, нажми кнопку «Разрешить ограниченные настройки», потом в меню ⋮ выбери «Разрешить ограниченные настройки».
 • В настройках батареи для ShakeDrop поставь «Без ограничений» и включи автозапуск, иначе HyperOS убьёт службу.
 • На рабочем столе встряхни телефон 3 раза (или нажми тест). Иконки упадут, наклоняй телефон, чтобы их двигать. Касание расталкивает иконки.
-• Двойной тап по экрану возвращает всё как было."""
+• Статус-бар, остров и нижняя полоса остаются рабочими. Шторка и центр управления временно прячут эффект.
+• Двойной тап по экрану плавно возвращает всё как было."""
     }
 }
