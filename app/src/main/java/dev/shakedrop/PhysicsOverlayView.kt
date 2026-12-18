@@ -23,8 +23,9 @@ import kotlin.math.hypot
 import kotlin.random.Random
 
 /**
- * Оверлей: показывает снимок рабочего стола без иконок и рисует поверх него иконки
- * как физические тела (JBox2D).
+ * Прозрачный оверлей: рисует только заплатки на местах старых иконок (чтобы настоящие
+ * иконки лаунчера не просвечивали) и сами иконки как физические тела (JBox2D).
+ * Всё остальное на экране (обои, виджеты, шторка, остров) остаётся живым.
  *
  * Окно оверлея не закрывает верхнюю полосу (статус-бар, остров) на [insetTop] пикселей
  * и нижнюю на [insetBottom], поэтому шторка и системные жесты остаются доступными.
@@ -67,6 +68,9 @@ class PhysicsOverlayView(
         var startAngle = 0f
     }
 
+    private class Patch(val bitmap: Bitmap, val x: Float, val y: Float)
+
+    private val patches = ArrayList<Patch>()
     private val bgW = bg.width
     private val bgH = bg.height
     private val ppm = bgW / 8f          // пикселей в «метре»: экран шириной 8 м
@@ -100,7 +104,10 @@ class PhysicsOverlayView(
 
         // Сначала вырезаем иконки (со скруглением), потом закрашиваем их места на фоне
         val crops = icons.map { maskedCrop(it) }
-        Inpaint.erase(bg, icons, (5 * density).toInt())
+        val filled = Inpaint.erase(bg, icons, (5 * density).toInt())
+        // Заплатки: закрашенные места со скруглёнными углами, лежат на месте старых иконок
+        for (f in filled) patches.add(Patch(maskedCrop(f), f.left.toFloat(), f.top.toFloat()))
+        bg.recycle() // снимок больше не нужен: иконки и заплатки уже вырезаны
 
         world.setAllowSleep(false)
 
@@ -267,7 +274,7 @@ class PhysicsOverlayView(
     override fun onDraw(canvas: Canvas) {
         // Окно начинается на insetTop пикселей ниже верха экрана
         canvas.translate(0f, -insetTop.toFloat())
-        canvas.drawBitmap(bg, 0f, 0f, null)
+        for (p in patches) canvas.drawBitmap(p.bitmap, p.x, p.y, paint)
         for (item in items) {
             canvas.save()
             canvas.translate(item.x, item.y)

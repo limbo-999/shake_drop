@@ -45,7 +45,7 @@ class ShakeService : AccessibilityService(), SensorEventListener {
     companion object {
         private const val TAG = "ShakeDrop"
         private const val PREFS = "shakedrop"
-        private const val POLL_MS = 400L
+        private const val POLL_MS = 150L
 
         @Volatile
         var instance: ShakeService? = null
@@ -73,6 +73,13 @@ class ShakeService : AccessibilityService(), SensorEventListener {
     private var covering = true
     private var foreignStreak = 0
     private var busy = false
+
+    // «недавние приложения» в HyperOS живут внутри лаунчера, поэтому ищем их в его дереве
+    private var baselineRecents = false
+    private var recentsNow = false
+    private var pollCount = 0
+    private var lastWindows = ""
+    private val quickCheck = Runnable { overlay?.let { checkFocus(it) } }
 
     // сглаженные показания акселерометра (для наклона)
     private var gx = 0f
@@ -141,6 +148,14 @@ class ShakeService : AccessibilityService(), SensorEventListener {
         eventLog.add("${stamp()} ${AccessibilityEvent.eventTypeToString(event.eventType)} $pkg $cls")
         if (eventLog.size > 25) eventLog.removeAt(0)
 
+        // Сменилось окно в фокусе (шторка открылась или закрылась): проверяем сразу, не ждём опроса
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        ) {
+            handler.removeCallbacks(quickCheck)
+            handler.postDelayed(quickCheck, 60)
+        }
+
         // В HyperOS недавние приложения живут внутри лаунчера: узнаём их по названию класса
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             cls.contains("recent", ignoreCase = true)
@@ -205,6 +220,7 @@ class ShakeService : AccessibilityService(), SensorEventListener {
 
         busy = true
         val icons = findIcons(root, home)
+        baselineRecents = recentsOpen(root)
         if (icons.size < 3) {
             busy = false
             say("Найдено иконок: ${icons.size}. Открой ShakeDrop и скопируй дамп")
@@ -271,6 +287,9 @@ class ShakeService : AccessibilityService(), SensorEventListener {
             overlayLp = lp
             covering = true
             foreignStreak = 0
+            recentsNow = false
+            pollCount = 0
+            lastWindows = ""
             eventLog.clear()
             getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("active", true).apply()
             note("эффект запущен (полосы без оверлея: сверху $top px, снизу $bottom px)")
@@ -303,20 +322,42 @@ class ShakeService : AccessibilityService(), SensorEventListener {
      */
     private fun checkFocus(v: PhysicsOverlayView) {
         val home = homePackage()
+        pollCount++
 
+        // Список окон пишем в отчёт, когда он меняется: по нему видно, чем является шторка, остров и недавние
+        val sb = StringBuilder()
         for (w in windows) {
-            val title = w.title?.toString() ?: continue
-            if (title.contains("recent", ignoreCase = true)) {
+            val b = Rect()
+            w.getBoundsInScreen(b)
+            val title = w.title?.toString()
+            sb.append("t=").append(w.type).append(" l=").append(w.layer)
+                .append(if (w.isActive) " active" else "")
+                .append(if (w.isFocused) " focus" else "")
+                .append(" \"").append(title).append("\" ").append(b.toShortString()).append(" | ")
+            if (title != null && title.contains("recent", ignoreCase = true)) {
                 dismiss("недавние приложения (окно «$title»)")
                 return
             }
         }
+        val snapshot = sb.toString()
+        if (snapshot != lastWindows) {
+            lastWindows = snapshot
+            eventLog.add("${stamp()} ОКНА: $snapshot")
+            if (eventLog.size > 40) eventLog.removeAt(0)
+        }
 
-        val active = rootInActiveWindow?.packageName?.toString() ?: return
+        val activeRoot = rootInActiveWindow
+        val active = activeRoot?.packageName?.toString() ?: return
+
+        // Недавние: ищем их узел в дереве лаунчера (раз в три опроса, дерево обходить дорого).
+        // Работает, только если на обычном рабочем столе такого узла не было (baselineRecents).
+        if (active == home && !baselineRecents && pollCount % 3 == 0) {
+            recentsNow = recentsOpen(activeRoot)
+        }
         when {
             active == home || active == packageName -> {
                 foreignStreak = 0
-                setCovering(true, "в фокусе рабочий стол")
+                setCovering(!recentsNow, if (recentsNow) "открыты недавние приложения" else "в фокусе рабочий стол")
             }
             isSystemUi(active) -> {
                 foreignStreak = 0
@@ -327,6 +368,26 @@ class ShakeService : AccessibilityService(), SensorEventListener {
                 if (foreignStreak >= 2) dismiss("на экране приложение $active")
             }
         }
+    }
+
+    /** Есть ли в видимой части дерева узел с id вроде «recents» или «overview». */
+    private fun recentsOpen(root: AccessibilityNodeInfo?): Boolean {
+        var visited = 0
+        fun scan(n: AccessibilityNodeInfo?, depth: Int): Boolean {
+            if (n == null || depth > 6 || visited > 150) return false
+            visited++
+            val id = n.viewIdResourceName
+            if (id != null && n.isVisibleToUser &&
+                (id.contains("recents", ignoreCase = true) || id.contains("overview", ignoreCase = true))
+            ) {
+                return true
+            }
+            for (i in 0 until n.childCount) {
+                if (scan(n.getChild(i), depth + 1)) return true
+            }
+            return false
+        }
+        return scan(root, 0)
     }
 
     private fun setCovering(cover: Boolean, why: String) {
@@ -377,6 +438,7 @@ class ShakeService : AccessibilityService(), SensorEventListener {
                     .append(r.toShortString())
                     .append(" click=").append(node.isClickable)
                     .append(" vis=").append(node.isVisibleToUser)
+                    .append(" id=").append(node.viewIdResourceName)
                     .append(" label=").append(label)
                     .append('\n')
             }
